@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Visitor intercom – voice</title>
+<!--
+  PRN Visitor Management – voice window (call.html)
+
+  Host this one file anywhere that serves https (GitHub Pages, Netlify, Cloudflare Pages).
+  The Apps Script app opens it in a small window when a call starts or is answered, because
+  pages served by Apps Script are not allowed to use the microphone.
+
+  What it does:
+    1. asks for the microphone (top-level page, so Chrome can show the permission prompt)
+    2. sets up the WebRTC audio connection
+    3. sends its set-up messages through the app window (window.opener + postMessage), which
+       forwards them to Apps Script; if that window is gone it calls the Apps Script web app
+       directly (doPost) using the session passed in the link
+    4. tells the app window what is happening: started, microphone ok/blocked, connected,
+       muted, failed, ended
+
+  Link format (after #, so nothing reaches the web host's logs):
+    role=caller|callee|test  to=SECURITY,PRN_RECEPTION  id=<call id>  visitor=<json>
+    exec=<Apps Script /exec URL>  t=<session token>  kiosk=1
+  No settings to change in this file.
+-->
+<style>
+  :root { --ink: #1d1d1f; --muted: #67676d; --line: rgba(0,0,0,.09); --navy: #023465; --navy-soft: #e9eef6;
+    --green: #17733c; --green-bg: #e4f5ea; --green-dot: #30b65a; --amber: #8f5200; --amber-bg: #fdf0db; --red: #c0261b; --red-bg: #fdebe9; --fill: #f2f2f5; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 15px/1.45 -apple-system, 'Segoe UI', Roboto, Inter, system-ui, sans-serif; color: var(--ink); background: #f5f5f7; display: grid; place-items: center; padding: 16px; -webkit-font-smoothing: antialiased; }
+  .card { width: 100%; max-width: 440px; background: #fff; border-radius: 28px; padding: 28px; box-shadow: 0 0 0 .5px rgba(0,0,0,.06), 0 20px 60px rgba(0,0,0,.08); }
+  .head { display: flex; gap: 16px; align-items: center; margin-bottom: 18px; }
+  .badge { position: relative; width: 60px; height: 60px; border-radius: 50%; background: var(--navy-soft); color: var(--navy); display: grid; place-items: center; flex-shrink: 0; }
+  .badge.ring { background: var(--green-bg); color: var(--green); } .badge.live { background: var(--green-bg); color: var(--green); }
+  .badge.bad { background: var(--amber-bg); color: var(--amber); }
+  .badge.ring::after { content: ''; position: absolute; inset: 0; border-radius: 50%; border: 2px solid var(--green-dot); animation: wave 1.4s ease-out infinite; }
+  .ph { width: 26px; height: 26px; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24c1.12.37 2.33.57 3.57.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2z'/%3E%3C/svg%3E") center/contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24c1.12.37 2.33.57 3.57.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2z'/%3E%3C/svg%3E") center/contain no-repeat; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -.02em; line-height: 1.2; }
+  .sub { margin: 3px 0 0; color: var(--muted); }
+  .meter { margin: 6px 0 14px; } .meter .lbl { font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; }
+  .bar { height: 10px; border-radius: 99px; background: var(--fill); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--green-dot); border-radius: 99px; transition: width .08s linear; }
+  .note { border-radius: 14px; padding: 12px 14px; font-size: 14px; margin: 0 0 14px; background: var(--fill); }
+  .note:empty { display: none; }
+  .note.warn { background: var(--amber-bg); color: var(--amber); } .note.bad { background: var(--red-bg); color: var(--red); } .note.ok { background: var(--green-bg); color: var(--green); }
+  .note ol { margin: 6px 0 0 18px; padding: 0; }
+  .steps { display: grid; gap: 10px; margin-bottom: 14px; }
+  .step { display: flex; gap: 10px; font-size: 14px; } .step .sub { font-size: 13px; margin: 1px 0 0; overflow-wrap: anywhere; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 4px; flex-shrink: 0; background: #c9c9cf; }
+  .dot.ok { background: var(--green-dot); } .dot.bad { background: var(--red); } .dot.wait { background: #f09a1a; }
+  .actions { display: flex; gap: 10px; }
+  button { flex: 1; min-height: 52px; border: 0; border-radius: 999px; font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; background: #e8e8ed; color: var(--ink); }
+  button:active { transform: scale(.98); } button:disabled { opacity: .45; cursor: default; }
+  button.end { background: var(--red); color: #fff; } button.on { background: var(--amber-bg); color: var(--amber); }
+  .foot { font-size: 12.5px; color: var(--muted); text-align: center; margin: 14px 0 0; }
+  .hidden { display: none !important; }
+  body.big .card { max-width: 560px; padding: 36px; } body.big h1 { font-size: 30px; } body.big .sub { font-size: 18px; }
+  body.big button { min-height: 64px; font-size: 19px; } body.big .badge { width: 76px; height: 76px; } body.big .ph { width: 34px; height: 34px; }
+  @keyframes wave { from { transform: scale(1); opacity: .9; } to { transform: scale(1.6); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .badge.ring::after { animation: none; } }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="head"><div class="badge" id="badge"><span class="ph"></span></div>
+    <div><h1 id="title">Voice call</h1><p class="sub" id="sub">Starting…</p></div></div>
+  <div class="steps hidden" id="steps"></div>
+  <div class="meter hidden" id="meter"><div class="lbl"><span>Your microphone</span><span id="micName"></span></div><div class="bar"><i id="lvl"></i></div></div>
+  <div class="note" id="note"></div>
+  <div class="actions"><button type="button" id="mute" class="hidden">Mute</button><button type="button" id="end" class="end">Hang up</button></div>
+  <p class="foot" id="foot">Keep this window open during the call. Closing it hangs up.</p>
+</main>
+<audio id="remote" autoplay playsinline></audio>
+
+<script>
+(function () {
+  'use strict';
+  /* ---------------- link parameters ---------------- */
+  var Q = {};
+  location.hash.slice(1).split('&').forEach(function (kv) {
+    var i = kv.indexOf('='); if (i > 0) Q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1));
+  });
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}   // keep the session out of history
+  var ROLE = Q.role || '', EXEC = Q.exec || '', TOKEN = Q.t || '';
+  if (Q.kiosk === '1') document.body.classList.add('big');
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var LABELS = { SECURITY: '7th floor security', PRN_RECEPTION: 'PRN reception', RECEPTION: 'ground floor reception' };
+
+  /* ---------------- state ---------------- */
+  var callId = Q.id || '', pc = null, stream = null, micOk = false, micNote = '', ended = false, remoteSet = false,
+      pollTimer = null, cfg = null, muted = false, connectedAt = 0, tick = null, audioCtx = null;
+
+  /* ---------------- talking to the app window ---------------- */
+  var opener = null; try { opener = window.opener; } catch (e) {}
+  var openerOrigin = '*', relay = false, seq = 0, pending = {};
+  function tell(state, extra) {          // status for the app window
+    var msg = { vms: 'status', state: state };
+    for (var k in (extra || {})) msg[k] = extra[k];
+    try { if (opener && !opener.closed) opener.postMessage(msg, openerOrigin); } catch (e) {}
+  }
+  window.addEventListener('message', function (e) {
+    if (!opener || e.source !== opener) return;
+    if (openerOrigin !== '*' && e.origin !== openerOrigin) return;
+    var d = e.data || {};
+    if (d.vms === 'hello-ack') { openerOrigin = e.origin; relay = true; if (helloDone) helloDone(); }
+    else if (d.vms === 'rpc-result' && pending[d.id]) {
+      var p = pending[d.id]; delete pending[d.id];
+      if (d.error) p.rej(new Error(d.error)); else p.res(d.result);
+    }
+    else if (d.vms === 'hangup') finish('Call ended', true);
+    else if (d.vms === 'end') finish('Call ended', false);
+    else if (d.vms === 'mute') setMute(!!d.on);
+  });
+  var helloDone = null;
+  function handshake() {
+    return new Promise(function (res) {
+      if (!opener) return res();
+      helloDone = function () { helloDone = null; res(); };
+      try { opener.postMessage({ vms: 'hello' }, '*'); } catch (e) { return res(); }
+      setTimeout(function () { if (helloDone) { helloDone = null; res(); } }, 1500);
+    });
+  }
+  function viaRelay(fn, args) {
+    return new Promise(function (res, rej) {
+      if (!opener || opener.closed) { var x = new Error('App window closed'); x.code = 'NO_RELAY'; return rej(x); }
+      var id = ++seq; pending[id] = { res: res, rej: rej };
+      opener.postMessage({ vms: 'rpc', id: id, fn: fn, args: args }, openerOrigin);
+      setTimeout(function () { if (pending[id]) { delete pending[id]; var e = new Error('No answer from the app window'); e.code = 'NO_RELAY'; rej(e); } }, 15000);
+    });
+  }
+  function direct(fn, args) {
+    if (!EXEC || !TOKEN) return Promise.reject(new Error('Lost contact with the visitor app. Close this window and call again.'));
+    return fetch(EXEC, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: fn, args: [TOKEN].concat(args) }) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { if (!j.ok) throw new Error(j.error || 'Server error'); return j.result; });
+  }
+  function rpc(fn, args) {   // args without the session token: the app window (or doPost) adds it
+    args = args || [];
+    if (relay) return viaRelay(fn, args).catch(function (e) { if (e.code === 'NO_RELAY') { relay = false; return direct(fn, args); } throw e; });
+    return direct(fn, args);
+  }
+
+  /* ---------------- screen ---------------- */
+  function show(title, sub, badge) {
+    $('title').textContent = title; $('sub').innerHTML = sub || '';
+    $('badge').className = 'badge' + (badge ? ' ' + badge : '');
+    document.title = title + ' – Visitor intercom';
+  }
+  function note(html, kind) { $('note').className = 'note' + (kind ? ' ' + kind : ''); $('note').innerHTML = html || ''; }
+  function errText(e) { return !e ? 'Unknown error' : ((e.name && e.name !== 'Error' ? e.name + ': ' : '') + (e.message || String(e))).slice(0, 160); }
+  var MIC_HELP = '<ol><li>Click the microphone icon (or the padlock) at the left of the address bar.</li><li>Set <b>Microphone</b> to <b>Allow</b>.</li><li>Close this window and call again.</li></ol>';
+
+  /* ---------------- microphone ---------------- */
+  function getMic() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { micNote = 'This browser does not allow microphone access'; return Promise.resolve(null); }
+    note('Please click <b>Allow</b> if your browser asks to use the microphone.', 'warn');
+    var ask = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+    var wait = new Promise(function (res) { setTimeout(function () { res('timeout'); }, 20000); });
+    return Promise.race([ask, wait]).then(function (st) {
+      if (st === 'timeout') { micNote = 'Microphone permission was not answered'; return null; }
+      stream = st; micOk = true; note('');
+      var t = st.getAudioTracks()[0]; $('micName').textContent = t && t.label ? t.label.slice(0, 40) : '';
+      meter(st); show_($('mute'), true);
+      return st;
+    }, function (e) {
+      micNote = e.name === 'NotAllowedError' ? 'Microphone blocked' : e.name === 'NotFoundError' ? 'No microphone connected' :
+                e.name === 'NotReadableError' ? 'The microphone is being used by another app' : 'Microphone not available (' + errText(e) + ')';
+      return null;
+    }).then(function (st) {
+      tell('mic', { ok: !!st, note: micNote });
+      if (!st) note('<b>' + esc(micNote) + '.</b> The other side won\'t hear you, but you can still hear them.' + (/blocked/i.test(micNote) ? MIC_HELP : ''), 'warn');
+      return st;
+    });
+  }
+  function show_(el, on) { el.classList.toggle('hidden', !on); }
+  function meter(st) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      var src = audioCtx.createMediaStreamSource(st), an = audioCtx.createAnalyser(), buf = new Uint8Array(256);
+      an.fftSize = 512; src.connect(an); show_($('meter'), true);
+      (function loop() {
+        if (ended) return;
+        an.getByteTimeDomainData(buf);
+        var peak = 0; for (var i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i] - 128));
+        $('lvl').style.width = (muted ? 0 : Math.min(100, peak / 64 * 100)) + '%';
+        requestAnimationFrame(loop);
+      })();
+    } catch (e) {}
+  }
+  function setMute(on) {
+    muted = on;
+    if (stream) stream.getAudioTracks().forEach(function (t) { t.enabled = !on; });
+    $('mute').textContent = on ? 'Unmute' : 'Mute'; $('mute').classList.toggle('on', on);
+    tell('muted', { on: on });
+  }
+  $('mute').onclick = function () { setMute(!muted); };
+  $('end').onclick = function () { finish('Call ended', true); };
+
+  /* ---------------- WebRTC ---------------- */
+  function newPC() {
+    var p = new RTCPeerConnection({ iceServers: (cfg && cfg.iceServers) || [{ urls: 'stun:stun.l.google.com:19302' }] });
+    p.ontrack = function (e) { var a = $('remote'); a.srcObject = e.streams[0]; var x = a.play(); if (x && x.catch) x.catch(function () {}); };
+    p.onconnectionstatechange = function () {
+      if (p.connectionState === 'connected' && !connectedAt) {
+        connectedAt = Date.now(); tell('connected');
+        if (!ended) { show('On call', esc(peer()) + ' · <span id="clock">0:00</span>', 'live'); if (micOk) note(''); startClock(); }
+      }
+      if (p.connectionState === 'failed') {
+        tell('failed', { reason: 'the two screens could not reach each other over the network' });
+        note('<b>Voice could not connect.</b> The two screens can\'t reach each other over the network. Use the reply buttons in the app; if this keeps happening, ask IT about a TURN server.', 'bad');
+      }
+    };
+    return p;
+  }
+  function gather(p) {
+    return new Promise(function (res) {
+      if (p.iceGatheringState === 'complete') return res();
+      var t = setTimeout(res, 2500);
+      p.addEventListener('icegatheringstatechange', function () { if (p.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
+    });
+  }
+  var peerName = '';
+  function peer() { return peerName || (Q.to ? Q.to.split(',').map(function (r) { return LABELS[r] || r; }).join(' and ') : 'the other screen'); }
+  function startClock() {
+    clearInterval(tick);
+    tick = setInterval(function () {
+      var s = Math.round((Date.now() - connectedAt) / 1000), el = $('clock');
+      if (el) el.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }, 1000);
+  }
+
+  /* ---------------- caller ---------------- */
+  function runCaller() {
+    show('Starting call…', 'To ' + esc(peer()), 'ring');
+    return getMic().then(function () {
+      if (ended) return;
+      var sdp = Promise.resolve('');
+      if (window.RTCPeerConnection) {
+        sdp = Promise.resolve().then(function () {
+          pc = newPC();
+          if (stream) stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
+          else pc.addTransceiver('audio', { direction: 'recvonly' });
+          return pc.createOffer();
+        }).then(function (o) { return pc.setLocalDescription(o); })
+          .then(function () { return gather(pc); })
+          .then(function () { return pc.localDescription.sdp; })
+          .catch(function (e) { micNote = micNote || errText(e); return ''; });
+      } else micNote = 'This browser does not support voice calls';
+      return sdp.then(function (offer) {
+        if (ended) return;
+        var visitor = {}; try { visitor = JSON.parse(Q.visitor || '{}'); } catch (e) {}
+        return rpc('intercomStart', [{ to: (Q.to || '').split(',').filter(Boolean), offer: offer, mic: micOk && !!offer,
+          voiceErr: offer ? (micOk ? '' : micNote) : (micNote || 'Voice could not start'), visitor: visitor }]).then(function (srv) {
+          callId = srv.id;
+          tell('started', { id: callId });
+          if (ended) { rpc('intercomEnd', [callId]).catch(function () {}); return; }
+          show('Calling…', esc(peer()), 'ring');
+          poll();
+        });
+      });
+    });
+  }
+
+  /* ---------------- answering ---------------- */
+  function runCallee() {
+    show('Answering…', '', 'ring');
+    return rpc('intercomPickUp', [callId]).then(function (r) {
+      peerName = (r.call.fromName ? r.call.fromName + ' · ' : '') + (r.call.fromLabel || '');
+      show('Connecting…', esc(peerName), 'ring');
+      return getMic().then(function () {
+        if (!r.offer || !window.RTCPeerConnection) {
+          tell('failed', { reason: r.call.voiceErr || 'the caller\'s screen has no voice' });
+          note('<b>The caller\'s screen has no voice</b>' + (r.call.voiceErr ? ' (' + esc(r.call.voiceErr) + ')' : '') + '. Use the reply buttons in the app.', 'warn');
+          return rpc('intercomAnswer', [callId, '', false]);
+        }
+        pc = newPC();
+        return pc.setRemoteDescription({ type: 'offer', sdp: r.offer }).then(function () {
+          if (stream) stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
+          else pc.getTransceivers().forEach(function (t) { try { t.direction = 'recvonly'; } catch (x) {} });
+          return pc.createAnswer();
+        }).then(function (a) { return pc.setLocalDescription(a); })
+          .then(function () { return gather(pc); })
+          .then(function () { return rpc('intercomAnswer', [callId, pc.localDescription.sdp, micOk]); });
+      });
+    }).then(function () { if (!ended) poll(); });
+  }
+
+  /* ---------------- following the call ---------------- */
+  function poll() {
+    if (ended) return;
+    rpc('intercomPoll', [callId]).then(function (r) {
+      var c = r.call; if (!c || ended) return;
+      if (c.byName && ROLE === 'caller') peerName = c.byName + ' · ' + c.byLabel;
+      if (ROLE === 'caller' && c.answer && pc && !remoteSet) {
+        remoteSet = true;
+        show('Connecting…', esc(peer()), 'ring');
+        pc.setRemoteDescription({ type: 'answer', sdp: c.answer }).catch(function (e) { tell('failed', { reason: errText(e) }); });
+      }
+      if (ROLE === 'caller' && c.status === 'ANSWERED' && !c.answer && !connectedAt) {
+        note('<b>' + esc(c.byName || 'They') + ' answered without voice.</b> Their replies will show in the app.', 'warn');
+      }
+      if (c.status === 'MISSED') return finish('No one answered', false);
+      if (c.status === 'ENDED' || c.status === 'CANCELLED') return finish('Call ended', false);
+    }).catch(function () {}).then(function () { if (!ended) pollTimer = setTimeout(poll, 1500); });
+  }
+
+  /* ---------------- ending ---------------- */
+  function finish(text, hangUp) {
+    if (ended) return; ended = true;
+    clearTimeout(pollTimer); clearInterval(tick);
+    if (hangUp && callId) rpc('intercomEnd', [callId]).catch(function () {});
+    try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    try { if (pc) pc.close(); } catch (e) {}
+    tell('ended', { byMe: !!hangUp });
+    show(text, '', text === 'No one answered' ? 'bad' : '');
+    note(''); show_($('mute'), false); show_($('meter'), false);
+    $('end').textContent = 'Close'; $('end').classList.remove('end'); $('end').onclick = function () { window.close(); };
+    $('foot').textContent = 'This window closes by itself.';
+    setTimeout(function () { window.close(); }, 2500);
+  }
+  window.addEventListener('pagehide', function () {
+    if (ended || ROLE === 'test') return;
+    tell('closing', { id: callId });                 // the app window hangs up
+    if (callId && EXEC && TOKEN && navigator.sendBeacon) {
+      try { navigator.sendBeacon(EXEC, new Blob([JSON.stringify({ fn: 'intercomEnd', args: [TOKEN, callId] })], { type: 'text/plain' })); } catch (e) {}
+    }
+  });
+
+  /* ---------------- voice test (role=test) ---------------- */
+  function runTest() {
+    show('Voice check', 'Testing this computer for voice calls…', '');
+    show_($('steps'), true); $('end').textContent = 'Close'; $('end').classList.remove('end');
+    $('end').onclick = function () { window.close(); }; $('foot').textContent = 'Speak: the green bar should move.';
+    var rows = [];
+    var draw = function () { $('steps').innerHTML = rows.map(function (r) {
+      return '<div class="step"><span class="dot ' + (r[0] === true ? 'ok' : r[0] === false ? 'bad' : 'wait') + '"></span><div><b>' + esc(r[1]) + '</b>' + (r[2] ? '<p class="sub">' + esc(r[2]) + '</p>' : '') + '</div></div>'; }).join(''); };
+    var row = function (ok, a, b) { rows.push([ok, a, b || '']); draw(); };
+    row(!!window.isSecureContext, window.isSecureContext ? 'Secure page (https)' : 'NOT a secure page');
+    row(!!window.RTCPeerConnection, window.RTCPeerConnection ? 'Voice calling (WebRTC) available' : 'Voice calling (WebRTC) NOT available', window.RTCPeerConnection ? '' : 'Use an up-to-date Chrome or Edge, or ask IT whether WebRTC is disabled by policy.');
+    getMic().then(function (st) {
+      row(!!st, st ? 'Microphone allowed' : 'Microphone: ' + micNote, st ? $('micName').textContent : 'Click the microphone icon or padlock in the address bar, set Microphone to Allow, then run this check again.');
+      if (!window.RTCPeerConnection) return { ok: false };
+      row(null, 'Network test', 'Checking…');
+      return new Promise(function (res) {
+        var a = new RTCPeerConnection({ iceServers: (cfg && cfg.iceServers) || [{ urls: 'stun:stun.l.google.com:19302' }] }), b = new RTCPeerConnection(), types = {};
+        a.onicecandidate = function (e) { if (e.candidate) { types[(e.candidate.candidate.match(/ typ (\w+)/) || [])[1]] = 1; b.addIceCandidate(e.candidate).catch(function () {}); } };
+        b.onicecandidate = function (e) { if (e.candidate) a.addIceCandidate(e.candidate).catch(function () {}); };
+        a.createDataChannel('t');
+        var done = false, fin = function (ok) { if (done) return; done = true; try { a.close(); b.close(); } catch (x) {} res({ ok: ok, stun: !!types.srflx }); };
+        a.onconnectionstatechange = function () { if (a.connectionState === 'connected') setTimeout(function () { fin(true); }, 800); if (a.connectionState === 'failed') fin(false); };
+        a.createOffer().then(function (o) { return a.setLocalDescription(o); }).then(function () { return b.setRemoteDescription(a.localDescription); })
+          .then(function () { return b.createAnswer(); }).then(function (o) { return b.setLocalDescription(o); })
+          .then(function () { return a.setRemoteDescription(b.localDescription); }).catch(function () { fin(false); });
+        setTimeout(function () { fin(a.connectionState === 'connected'); }, 6000);
+      }).then(function (r) {
+        rows.pop();
+        row(r.ok, r.ok ? 'Network test passed' : 'Network test FAILED', r.ok ? '' : 'This computer could not set up a voice connection.');
+        row(r.stun ? true : null, 'Route to other networks (STUN)', r.stun ? 'Reachable' : 'Not reachable – fine if all screens share one office network; otherwise a TURN server is needed.');
+        return r;
+      });
+    }).then(function (r) {
+      var ready = micOk && r && r.ok;
+      show(ready ? 'Ready for voice calls' : 'Not ready yet', ready ? 'This computer can make and answer voice calls.' : 'Fix the red steps above.', ready ? 'live' : 'bad');
+      tell('test', { ready: !!ready, mic: micOk, net: !!(r && r.ok) });
+    });
+  }
+
+  /* ---------------- start ---------------- */
+  if (!/^(caller|callee|test)$/.test(ROLE)) {
+    show('Visitor intercom', 'This window opens by itself when a call starts in the visitor app.', '');
+    $('end').textContent = 'Close'; $('end').classList.remove('end'); $('end').onclick = function () { window.close(); };
+    return;
+  }
+  handshake().then(function () {
+    if (ROLE === 'test') return rpc('intercomConfig', []).then(function (c) { cfg = c; }, function () {}).then(runTest);
+    return rpc('intercomConfig', []).then(function (c) { cfg = c; }, function () {})
+      .then(ROLE === 'caller' ? runCaller : runCallee);
+  }).catch(function (e) {
+    var m = errText(e).replace(/^Error: /, '');
+    if (/SESSION_EXPIRED/.test(m)) m = 'Your sign-in to the visitor app has expired. Sign in again there, then call again.';
+    tell('error', { message: m });
+    show('Call not connected', esc(m), 'bad');
+    ended = true; clearTimeout(pollTimer);
+    $('end').textContent = 'Close'; $('end').classList.remove('end'); $('end').onclick = function () { window.close(); };
+    show_($('mute'), false);
+  });
+})();
+</script>
+</body>
+</html>
