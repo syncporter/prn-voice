@@ -57,6 +57,17 @@
   button:active { transform: scale(.98); } button:disabled { opacity: .45; cursor: default; }
   button.end { background: var(--red); color: #fff; } button.on { background: var(--amber-bg); color: var(--amber); }
   .foot { font-size: 12.5px; color: var(--muted); text-align: center; margin: 14px 0 0; }
+  .visitor { background: var(--fill); border-radius: 14px; padding: 11px 14px; font-size: 14px; margin: 0 0 14px; }
+  .replies { display: grid; gap: 8px; margin: 0 0 14px; }
+  .reply { border-radius: 16px; padding: 13px 15px; font-size: 16px; font-weight: 600; background: #e8f1fd; color: var(--navy); }
+  .reply small { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 3px; }
+  .reply.ok { background: var(--green-bg); color: var(--green); } .reply.wait { background: var(--amber-bg); color: var(--amber); } .reply.no { background: var(--red-bg); color: var(--red); }
+  body.big .reply { font-size: 26px; text-align: center; padding: 22px 18px; letter-spacing: -.02em; line-height: 1.25; }
+  .qlbl { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 8px; }
+  .quick { display: grid; gap: 8px; margin: 0 0 16px; }
+  .quick button { min-height: 0; flex: none; text-align: left; border-radius: 14px; padding: 12px 14px; font-size: 14px; background: var(--fill); }
+  .quick button.ok { background: var(--green-bg); color: var(--green); } .quick button.no { background: var(--red-bg); color: var(--red); } .quick button.wait { background: var(--amber-bg); color: var(--amber); }
+  .quick button.sent { outline: 2px solid currentColor; }
   .hidden { display: none !important; }
   body.big .card { max-width: 560px; padding: 36px; } body.big h1 { font-size: 30px; } body.big .sub { font-size: 18px; }
   body.big button { min-height: 64px; font-size: 19px; } body.big .badge { width: 76px; height: 76px; } body.big .ph { width: 34px; height: 34px; }
@@ -70,7 +81,10 @@
     <div><h1 id="title">Voice call</h1><p class="sub" id="sub">Starting…</p></div></div>
   <div class="steps hidden" id="steps"></div>
   <div class="meter hidden" id="meter"><div class="lbl"><span>Your microphone</span><span id="micName"></span></div><div class="bar"><i id="lvl"></i></div></div>
+  <div class="visitor hidden" id="visitor"></div>
   <div class="note" id="note"></div>
+  <div class="replies hidden" id="replies" aria-live="polite"></div>
+  <div class="hidden" id="quickWrap"><div class="qlbl" id="qlbl"></div><div class="quick" id="quick"></div></div>
   <div class="actions"><button type="button" id="mute" class="hidden">Mute</button><button type="button" id="end" class="end">Hang up</button></div>
   <p class="foot" id="foot">Keep this window open during the call. Closing it hangs up.</p>
 </main>
@@ -154,6 +168,86 @@
   function note(html, kind) { $('note').className = 'note' + (kind ? ' ' + kind : ''); $('note').innerHTML = html || ''; }
   function errText(e) { return !e ? 'Unknown error' : ((e.name && e.name !== 'Error' ? e.name + ': ' : '') + (e.message || String(e))).slice(0, 160); }
   var MIC_HELP = '<ol><li>Click the microphone icon (or the padlock) at the left of the address bar.</li><li>Set <b>Microphone</b> to <b>Allow</b>.</li><li>Close this window and call again.</li></ol>';
+
+  /* ---------------- on-call messages (one-tap replies) ----------------
+     Same messages as the app. Staff tap one; it shows in large text on the kiosk and is logged
+     in the Calls sheet as the consent record. */
+  var REPLIES_TO_KIOSK = [
+    { t: 'Host confirms – please come up to the 7th floor', c: 'ok' },
+    { t: 'Please wait – we are checking with your host', c: 'wait' },
+    { t: 'Your host is not available yet – please wait at reception', c: 'wait' },
+    { t: 'This visit is not approved – please see the receptionist', c: 'no' }
+  ];
+  var REPLIES_STAFF = [
+    { t: 'Approved – send the visitor up', c: 'ok' },
+    { t: 'Please hold the visitor downstairs', c: 'wait' },
+    { t: 'Not approved', c: 'no' }
+  ];
+  var KIOSK = Q.kiosk === '1', otherRole = '', replies = [], repliesKey = '', quickShown = false;
+  function replyClass(t) {
+    var all = REPLIES_TO_KIOSK.concat(REPLIES_STAFF);
+    for (var i = 0; i < all.length; i++) if (all[i].t === t) return all[i].c;
+    return '';
+  }
+  function hhmm(ms) { var d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+  function showReplies(list) {
+    list = list || [];
+    var key = list.map(function (r) { return r.at + r.text; }).join('|');
+    if (key === repliesKey) return;
+    var isNew = list.length > replies.length;
+    repliesKey = key; replies = list;
+    var shown = KIOSK ? list.slice(-1) : list.slice(-4);
+    $('replies').innerHTML = shown.map(function (r) {
+      return '<div class="reply ' + replyClass(r.text) + '">' + (KIOSK ? '' : '<small>' + esc(r.name) + ' · ' + hhmm(r.at) + '</small>') + esc(r.text) + '</div>';
+    }).join('');
+    show_($('replies'), shown.length > 0);
+    if (isNew && list.length) {
+      var last = list[list.length - 1];
+      tell('reply', { text: last.text });
+      if (KIOSK) chime(replyClass(last.text));
+    }
+  }
+  function showQuick() {
+    if (quickShown || KIOSK || !otherRole || ended) return;
+    quickShown = true;
+    var toKiosk = otherRole === 'RECEPTION', set = toKiosk ? REPLIES_TO_KIOSK : REPLIES_STAFF;
+    $('qlbl').textContent = toKiosk ? 'Tap to show on the ground floor screen' : 'Quick reply';
+    $('quick').innerHTML = set.map(function (q, i) { return '<button type="button" class="' + q.c + '" data-i="' + i + '">' + esc(q.t) + '</button>'; }).join('');
+    Array.prototype.forEach.call($('quick').querySelectorAll('button'), function (b) {
+      b.onclick = function () { sendReply(set[+b.getAttribute('data-i')].t, b); };
+    });
+    show_($('quickWrap'), true);
+  }
+  function sendReply(text, btn) {
+    if (!callId) return;
+    btn.disabled = true;
+    rpc('intercomReply', [callId, text]).then(function (c) {
+      btn.disabled = false; btn.classList.add('sent');
+      setTimeout(function () { btn.classList.remove('sent'); }, 1500);
+      showReplies(c.replies);
+    }, function (e) {
+      btn.disabled = false;
+      note('<b>Message not sent:</b> ' + esc(errText(e).replace(/^Error: /, '')), 'bad');
+    });
+  }
+  function chime(kind) {   // short sound on the kiosk when a reply arrives
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      var notes = kind === 'no' ? [523, 392] : [659, 880], t = audioCtx.currentTime;
+      notes.forEach(function (f, i) {
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = f; g.gain.setValueAtTime(.0001, t + i * .18); g.gain.exponentialRampToValueAtTime(.25, t + i * .18 + .02);
+        g.gain.exponentialRampToValueAtTime(.0001, t + i * .18 + .35);
+        o.connect(g); g.connect(audioCtx.destination); o.start(t + i * .18); o.stop(t + i * .18 + .4);
+      });
+    } catch (e) {}
+  }
+  function showVisitor(v) {
+    if (!v || !(v.name || v.host)) return;
+    $('visitor').innerHTML = (v.name ? '<div><b>Visitor:</b> ' + esc(v.name) + (v.phone ? ' · ' + esc(v.phone) : '') + '</div>' : '') +
+      (v.host ? '<div><b>Here to see:</b> ' + esc(v.host) + '</div>' : '');
+    show_($('visitor'), true);
+  }
 
   /* ---------------- microphone ---------------- */
   function getMic() {
@@ -271,6 +365,8 @@
     show('Answering…', '', 'ring');
     return rpc('intercomPickUp', [callId]).then(function (r) {
       peerName = (r.call.fromName ? r.call.fromName + ' · ' : '') + (r.call.fromLabel || '');
+      otherRole = r.call.fromRole || '';
+      showVisitor(r.call.visitor);
       show('Connecting…', esc(peerName), 'ring');
       return getMic().then(function () {
         if (!r.offer || !window.RTCPeerConnection) {
@@ -287,7 +383,7 @@
           .then(function () { return gather(pc); })
           .then(function () { return rpc('intercomAnswer', [callId, pc.localDescription.sdp, micOk]); });
       });
-    }).then(function () { if (!ended) poll(); });
+    }).then(function () { if (!ended) { showQuick(); poll(); } });
   }
 
   /* ---------------- following the call ---------------- */
@@ -296,6 +392,9 @@
     rpc('intercomPoll', [callId]).then(function (r) {
       var c = r.call; if (!c || ended) return;
       if (c.byName && ROLE === 'caller') peerName = c.byName + ' · ' + c.byLabel;
+      if (ROLE === 'caller' && c.byRole) otherRole = c.byRole;
+      showReplies(c.replies);
+      if (c.status === 'ANSWERED' || (ROLE === 'callee' && c.status === 'CONNECTING')) showQuick();
       if (ROLE === 'caller' && c.answer && pc && !remoteSet) {
         remoteSet = true;
         show('Connecting…', esc(peer()), 'ring');
@@ -318,10 +417,10 @@
     try { if (pc) pc.close(); } catch (e) {}
     tell('ended', { byMe: !!hangUp });
     show(text, '', text === 'No one answered' ? 'bad' : '');
-    note(''); show_($('mute'), false); show_($('meter'), false);
+    note(''); show_($('mute'), false); show_($('meter'), false); show_($('quickWrap'), false);
     $('end').textContent = 'Close'; $('end').classList.remove('end'); $('end').onclick = function () { window.close(); };
     $('foot').textContent = 'This window closes by itself.';
-    setTimeout(function () { window.close(); }, 2500);
+    setTimeout(function () { window.close(); }, KIOSK && replies.length ? 10000 : 2500);
   }
   window.addEventListener('pagehide', function () {
     if (ended || ROLE === 'test') return;
