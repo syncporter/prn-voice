@@ -57,6 +57,7 @@
   button:active { transform: scale(.98); } button:disabled { opacity: .45; cursor: default; }
   button.end { background: var(--red); color: #fff; } button.on { background: var(--amber-bg); color: var(--amber); }
   .foot { font-size: 12.5px; color: var(--muted); text-align: center; margin: 14px 0 0; }
+  .visitor .remind { font-weight: 700; color: var(--amber); margin-bottom: 4px; }
   .visitor { background: var(--fill); border-radius: 14px; padding: 11px 14px; font-size: 14px; margin: 0 0 14px; }
   .replies { display: grid; gap: 8px; margin: 0 0 14px; }
   .reply { border-radius: 16px; padding: 13px 15px; font-size: 16px; font-weight: 600; background: #e8f1fd; color: var(--navy); }
@@ -244,8 +245,12 @@
   }
   function showVisitor(v) {
     if (!v || !(v.name || v.host)) return;
-    $('visitor').innerHTML = (v.name ? '<div><b>Visitor:</b> ' + esc(v.name) + (v.phone ? ' · ' + esc(v.phone) : '') + '</div>' : '') +
-      (v.host ? '<div><b>Here to see:</b> ' + esc(v.host) + '</div>' : '');
+    var waited = '';
+    if (v.since) { var m = Math.round((Date.now() - v.since) / 60000); waited = m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm'; }
+    $('visitor').innerHTML = (v.reminder ? '<div class="remind">Reminder: this visitor is still waiting downstairs</div>' : '') +
+      (v.name ? '<div><b>Visitor:</b> ' + esc(v.name) + (v.phone ? ' · ' + esc(v.phone) : '') + '</div>' : '') +
+      (v.host ? '<div><b>Here to see:</b> ' + esc(v.host) + '</div>' : '') +
+      (v.visitId ? '<div><b>Visit:</b> ' + esc(v.visitId) + (waited ? ' · waiting ' + esc(waited) : '') + '</div>' : '');
     show_($('visitor'), true);
   }
 
