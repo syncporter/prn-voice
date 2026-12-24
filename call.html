@@ -319,7 +319,7 @@
   function gather(p) {
     return new Promise(function (res) {
       if (p.iceGatheringState === 'complete') return res();
-      var t = setTimeout(res, 2500);
+      var t = setTimeout(res, cfg && cfg.hasTurn ? 6000 : 2500);
       p.addEventListener('icegatheringstatechange', function () { if (p.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
     });
   }
@@ -462,9 +462,24 @@
           .then(function () { return a.setRemoteDescription(b.localDescription); }).catch(function () { fin(false); });
         setTimeout(function () { fin(a.connectionState === 'connected'); }, 6000);
       }).then(function (r) {
+        if (!(cfg && cfg.hasTurn)) return r;
+        // Relay check: a connection that may ONLY use the relay must get a relay route from it
+        return new Promise(function (res2) {
+          var got = false, rp;
+          try { rp = new RTCPeerConnection({ iceServers: cfg.iceServers, iceTransportPolicy: 'relay' }); } catch (e) { r.relay = false; return res2(r); }
+          rp.onicecandidate = function (e) { if (e.candidate && / typ relay/.test(e.candidate.candidate)) { got = true; done2(); } };
+          rp.onicegatheringstatechange = function () { if (rp.iceGatheringState === 'complete') done2(); };
+          var fin2 = false, done2 = function () { if (fin2) return; fin2 = true; try { rp.close(); } catch (x) {} r.relay = got; res2(r); };
+          rp.createDataChannel('relay');
+          rp.createOffer().then(function (o) { return rp.setLocalDescription(o); }).catch(done2);
+          setTimeout(done2, 8000);
+        });
+      }).then(function (r) {
         rows.pop();
         row(r.ok, r.ok ? 'Network test passed' : 'Network test FAILED', r.ok ? '' : 'This computer could not set up a voice connection.');
         row(r.stun ? true : null, 'Route to other networks (STUN)', r.stun ? 'Reachable' : 'Not reachable – fine if all screens share one office network; otherwise a TURN server is needed.');
+        if (!(cfg && cfg.hasTurn)) row(null, 'TURN relay: not set up', 'Needed when the screens are on different networks (e.g. building Wi-Fi vs office network). Add the free Metered relay details to TURN_SERVERS in Code.gs.');
+        else row(r.relay, r.relay ? 'TURN relay reachable' : 'TURN relay NOT reachable', r.relay ? 'Calls can connect even when the screens are on different networks.' : 'Check the username and password copied into TURN_SERVERS in Code.gs, and that your network allows ports 80/443 to the relay.');
         return r;
       });
     }).then(function (r) {
